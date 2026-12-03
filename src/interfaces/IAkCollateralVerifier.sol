@@ -16,6 +16,8 @@ struct AkCollateralVerificationResult {
 }
 
 interface IAkCollateralVerifier {
+    function requireGcpProductionIdentity(bytes calldata leaf) external pure;
+
     function validateAkPub(AkPubCollateralType collateralType, PublicIdentity calldata akPub)
         external
         pure

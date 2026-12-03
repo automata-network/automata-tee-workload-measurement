@@ -2,10 +2,12 @@
 pragma solidity ^0.8.27;
 
 import {Attribute, AttributeRequirement} from "../types/Common.sol";
+import {PlatformKind} from "../lib/PlatformKinds.sol";
 import {TEEType} from "../types/Evidence.sol";
 import {IAmdSnpSecurityPolicyRegistry} from "./registries/IAmdSnpSecurityPolicyRegistry.sol";
 
 struct VerifiedTeePolicyInputs {
+    PlatformKind platformKind;
     TEEType teeType;
     uint256 enabledTeeAttributes;
     uint256 intelTdxTcbStatusBit;
@@ -19,6 +21,11 @@ struct VerifiedTeePolicyInputs {
 
 interface ITeeSecurityPolicyVerifier {
     function amdSnpSecurityPolicyRegistry() external view returns (IAmdSnpSecurityPolicyRegistry);
+
+    function publishedPlatformKind(Attribute[] calldata profile, Attribute[] calldata variant)
+        external
+        pure
+        returns (bool found, PlatformKind kind);
 
     function verifyTeePolicy(
         VerifiedTeePolicyInputs calldata inputs,

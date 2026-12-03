@@ -9,6 +9,7 @@ import {AmdSnpSecurityPolicyUpdate} from "../src/interfaces/registries/IAmdSnpSe
 import {VerifiedTeePolicyInputs} from "../src/interfaces/ITeeSecurityPolicyVerifier.sol";
 import {AmdSnpPolicy} from "../src/lib/AmdSnpPolicy.sol";
 import {Attribute, AttributeRequirement} from "../src/types/Common.sol";
+import {PlatformKind, PlatformKinds} from "../src/lib/PlatformKinds.sol";
 import {TEEType} from "../src/types/Evidence.sol";
 import {
     PLATFORM_PROFILES_ALLOWED,
@@ -53,22 +54,73 @@ contract TeeSecurityPolicyVerifierTest is Test {
         AttributeRequirement[] memory requirements = new AttributeRequirement[](1);
         requirements[0] = AttributeRequirement(PLATFORM_PROFILES_ALLOWED, allowed);
 
-        vm.expectRevert(
-            abi.encodeWithSelector(TeeSecurityPolicyVerifier.AttributeNotFound.selector, PLATFORM_PROFILES_ALLOWED)
-        );
+        vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
         verifier.verifyTeePolicy(inputs, none, none, requirements);
         Attribute[] memory attributes = new Attribute[](1);
         attributes[0] = Attribute(PLATFORM_PROFILES_ALLOWED, keccak256("gcp-tdx"));
-        vm.expectRevert(
-            abi.encodeWithSelector(
-                TeeSecurityPolicyVerifier.AttributeValueNotAllowed.selector,
-                PLATFORM_PROFILES_ALLOWED,
-                keccak256("gcp-tdx")
-            )
-        );
+        vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
         verifier.verifyTeePolicy(inputs, attributes, none, requirements);
         attributes[0].value = keccak256("gcp-sev");
         verifier.verifyTeePolicy(inputs, attributes, none, requirements);
+    }
+
+    function testMixedAllowlistRequiresMatchingTeeAndAcceptsOnlyCpuReportsOnLegacyProfiles() public {
+        Attribute[] memory none = new Attribute[](0);
+        Attribute[] memory attrs = new Attribute[](1);
+        AttributeRequirement[] memory reqs = new AttributeRequirement[](1);
+        bytes32[] memory allowed = new bytes32[](2);
+        allowed[0] = keccak256("gcp-sev");
+        for (uint256 i; i < 2; ++i) {
+            PlatformKind cpu = i == 0 ? PlatformKind.GcpTdx : PlatformKind.GcpSevSnp;
+            allowed[1] = PlatformKinds.nameOf(cpu);
+            reqs[0] = AttributeRequirement(PLATFORM_PROFILES_ALLOWED, allowed);
+            VerifiedTeePolicyInputs memory inputs = _validInputs();
+            attrs[0] = Attribute(PLATFORM_PROFILES_ALLOWED, allowed[1]);
+            inputs.platformKind = cpu;
+            inputs.teeType = TEEType.AmdSev;
+            vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+            verifier.verifyTeePolicy(inputs, attrs, none, reqs);
+            inputs.platformKind = PlatformKind.GcpSev;
+            vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+            verifier.verifyTeePolicy(inputs, none, none, reqs);
+            attrs[0].value = allowed[0];
+            inputs.teeType = PlatformKinds.tee(cpu);
+            vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+            verifier.verifyTeePolicy(inputs, attrs, none, reqs);
+            inputs.platformKind = cpu;
+            inputs.intelTdxTcbStatusBit = TDX_TCB_STATUS_OK;
+            if (i == 1) {
+                AmdSnpSecurityPolicyUpdate[] memory updates = new AmdSnpSecurityPolicyUpdate[](1);
+                updates[0] = _activeUpdate(GENOA_CPUID, 1);
+                vm.prank(OWNER);
+                registry.updatePolicies(updates, SOURCE_DIGEST);
+            }
+            vm.expectRevert(
+                abi.encodeWithSelector(TeeSecurityPolicyVerifier.AttributeNotFound.selector, PLATFORM_PROFILES_ALLOWED)
+            );
+            verifier.verifyTeePolicy(inputs, none, none, reqs);
+            verifier.verifyTeePolicy(inputs, none, none, new AttributeRequirement[](0));
+        }
+    }
+
+    function testPublishedPlatformUsesVariantAndDistinguishesMissingFromUnknown() public {
+        Attribute[] memory none = new Attribute[](0);
+        (bool found,) = verifier.publishedPlatformKind(none, none);
+        assertFalse(found);
+        Attribute[] memory profile = new Attribute[](1);
+        Attribute[] memory variant = new Attribute[](1);
+        profile[0] = Attribute(PLATFORM_PROFILES_ALLOWED, keccak256("gcp-sev"));
+        for (uint256 i; i <= uint256(type(PlatformKind).max); ++i) {
+            PlatformKind expected = PlatformKind(i);
+            variant[0] = Attribute(PLATFORM_PROFILES_ALLOWED, PlatformKinds.nameOf(expected));
+            PlatformKind selected;
+            (found, selected) = verifier.publishedPlatformKind(profile, variant);
+            assertTrue(found);
+            assertEq(uint256(selected), uint256(expected));
+        }
+        variant[0].value = bytes32(0);
+        vm.expectPartialRevert(PlatformKinds.UnknownPlatform.selector);
+        verifier.publishedPlatformKind(profile, variant);
     }
 
     function testVerifyAmdSnpMitigationVectorsRequireVersionFiveAndAllRequiredBits() public {
@@ -319,6 +371,7 @@ contract TeeSecurityPolicyVerifierTest is Test {
     function testVerifyIntelTdxTcbPolicyAppliesVariantOverride() public view {
         uint256 configurationNeeded = uint256(1) << 3;
         VerifiedTeePolicyInputs memory inputs = VerifiedTeePolicyInputs({
+            platformKind: PlatformKind.GcpTdx,
             teeType: TEEType.IntelTDX,
             enabledTeeAttributes: 0,
             intelTdxTcbStatusBit: configurationNeeded,
@@ -683,6 +736,7 @@ contract TeeSecurityPolicyVerifierTest is Test {
 
     function _validInputs() private pure returns (VerifiedTeePolicyInputs memory) {
         return VerifiedTeePolicyInputs({
+            platformKind: PlatformKind.GcpSevSnp,
             teeType: TEEType.AmdSevSnp,
             enabledTeeAttributes: 0,
             intelTdxTcbStatusBit: 0,

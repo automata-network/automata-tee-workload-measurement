@@ -21,6 +21,7 @@ import {ITeeVerifier} from "../src/interfaces/ITeeVerifier.sol";
 import {AmdSnpSecurityPolicyUpdate} from "../src/interfaces/registries/IAmdSnpSecurityPolicyRegistry.sol";
 import {ISessionRegistry} from "../src/interfaces/registries/ISessionRegistry.sol";
 import {IZkVerifierRegistry} from "../src/interfaces/registries/IZkVerifierRegistry.sol";
+import {PlatformKinds} from "../src/lib/PlatformKinds.sol";
 import {LibKey} from "../src/lib/LibKey.sol";
 import {MockSignatureVerifier} from "./mocks/MockSignatureVerifier.sol";
 import {
@@ -1754,13 +1755,22 @@ contract SessionLifecycleTest is Test {
         private
         returns (PolicyIds memory ids)
     {
+        return _gcpPolicy("gcp-sev", allowed, imageRules, workloadRules);
+    }
+
+    function _gcpPolicy(
+        string memory name,
+        bytes32[] memory allowed,
+        PcrSpec256[] memory imageRules,
+        PcrSpec256[] memory workloadRules
+    ) private returns (PolicyIds memory ids) {
         (BaseImageSpec memory image, PlatformProfile memory profile, MeasurementVariant memory variant) = baseImageRegistry.getVariant(
             oldPolicy.baseImageId, oldPolicy.platformProfileId, oldPolicy.measurementVariantId
         );
         image.version = vm.toString(++nextTeePolicyVersion);
-        profile.name = "gcp-sev";
+        profile.name = name;
         profile.attributes = new Attribute[](1);
-        profile.attributes[0] = Attribute(PLATFORM_PROFILES_ALLOWED, keccak256("gcp-sev"));
+        profile.attributes[0] = Attribute(PLATFORM_PROFILES_ALLOWED, keccak256(bytes(name)));
         profile.invariantPcrPolicy.pcrSpecs256 = imageRules;
         PlatformProfile[] memory profiles = new PlatformProfile[](1);
         profiles[0] = profile;
@@ -1794,6 +1804,24 @@ contract SessionLifecycleTest is Test {
         evidence.tpmQuoteReport =
             _quoteReport(42, values, hex"010080", sha256(abi.encode(values[0].value, values[1].value)));
         _mockFullEvidence(evidence, LibKey.computeKeyFingerprint(ownerIdentity), 0, oldAk, oldTpmSigningKey, bytes32(0));
+        vm.mockCall(
+            AK_COLLATERAL_VERIFIER, abi.encodeCall(IAkCollateralVerifier.requireGcpProductionIdentity, (chain[0])), ""
+        );
+        bytes32 nonce = keccak256(
+            abi.encode(
+                SESSION_NONCE_DOMAIN,
+                block.chainid,
+                address(sessionRegistry),
+                LibKey.computeKeyFingerprint(ownerIdentity),
+                uint256(0)
+            )
+        );
+        CertPubkey memory key = CertPubkey({algo: 0x0023, params: 0x0003, data: oldTpmSigningKey.key});
+        vm.mockCall(
+            TPM_ATTESTATION,
+            ITpmAttestation.verifyTpmKeyCertification.selector,
+            abi.encode(key, abi.encodePacked(nonce))
+        );
         // Plain SEV must never use the CPU verifier or derive a provider PCR15.
         vm.mockCallRevert(TEE_VERIFIER, ITeeVerifier.verifyTeeReport.selector, bytes("unexpected CPU report"));
         vm.mockCallRevert(TEE_VERIFIER, ITeeVerifier.deriveGcpPcr15ExtendValue.selector, bytes("unexpected PCR15"));
@@ -1824,7 +1852,10 @@ contract SessionLifecycleTest is Test {
 
     function testGcpSevRegistersWithExplicitProfileAndSignedPcrPins() public {
         AttestationEvidence memory e = _gcpSevEvidence();
-        PolicyIds memory ids = _gcpSevPolicy(_gcpSevAllowed(), _gcpSevPins(), _staticPcr23Policy());
+        bytes32[] memory allowed = new bytes32[](2);
+        allowed[0] = keccak256("gcp-sev");
+        allowed[1] = keccak256("gcp-tdx");
+        PolicyIds memory ids = _gcpSevPolicy(allowed, _gcpSevPins(), _staticPcr23Policy());
         vm.expectCall(TEE_VERIFIER, abi.encodeWithSelector(ITeeVerifier.verifyTeeReport.selector), uint64(0));
         vm.expectCall(TEE_VERIFIER, abi.encodeWithSelector(ITeeVerifier.deriveGcpPcr15ExtendValue.selector), uint64(0));
         bytes32 expected = _sessionId(
@@ -1836,7 +1867,7 @@ contract SessionLifecycleTest is Test {
 
     function testGcpSevRequiresAllowedProfile() public {
         AttestationEvidence memory e = _gcpSevEvidence();
-        vm.expectRevert(TeeSecurityPolicyVerifier.GcpSevRequiresWorkloadOptIn.selector);
+        vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
         _registerGcpSev(e, oldPolicy);
         PolicyIds memory empty = _gcpSevPolicy(new bytes32[](0), _gcpSevPins(), _staticPcr23Policy());
         vm.expectRevert(TeeSecurityPolicyVerifier.GcpSevRequiresWorkloadOptIn.selector);
@@ -1850,17 +1881,170 @@ contract SessionLifecycleTest is Test {
 
     function testGcpSevRequiresExactProviderAndEmptyRawCpuReport() public {
         AttestationEvidence memory e = _gcpSevEvidence();
+        PolicyIds memory policy = _gcpSevPolicy(_gcpSevAllowed(), _gcpSevPins(), _staticPcr23Policy());
         e.teeReport.data = hex"01";
         vm.expectRevert(SessionRegistry.InvalidGcpSevEvidence.selector);
-        _registerGcpSev(e, oldPolicy);
+        _registerGcpSev(e, policy);
         e.teeReport.data = "";
         e.teeReport.verificationBackendType = VerificationBackendType.ZkSuccinct;
         vm.expectRevert(SessionRegistry.InvalidGcpSevEvidence.selector);
-        _registerGcpSev(e, oldPolicy);
+        _registerGcpSev(e, policy);
         e.teeReport.verificationBackendType = VerificationBackendType.Solidity;
         e.akPubCollateral.akPubCollateralType = AkPubCollateralType.AzureMaaJwt;
-        vm.expectRevert(SessionRegistry.InvalidGcpSevEvidence.selector);
-        _registerGcpSev(e, oldPolicy);
+        vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+        _registerGcpSev(e, policy);
+    }
+
+    function testGcpSevRotationAcceptsMatchingCertifyExtraData() public {
+        AttestationEvidence memory full = _gcpSevEvidence();
+        PolicyIds memory ids = _gcpSevPolicy(_gcpSevAllowed(), _gcpSevPins(), _staticPcr23Policy());
+        bytes32 predecessor = _registerGcpSev(full, ids);
+        SessionKeyRotationEvidence memory rotation =
+            _rotationEvidence(43, oldAk, oldTpmSigningKey, _identity(ALGO_ID_ES256K, 43));
+        rotation.tpmQuoteReport = full.tpmQuoteReport;
+        TpmQuoteEvidence memory quote = abi.decode(rotation.tpmQuoteReport.data, (TpmQuoteEvidence));
+        quote.tpmSignature = hex"43";
+        rotation.tpmQuoteReport.data = abi.encode(quote);
+        bytes32 ownerFingerprint = LibKey.computeKeyFingerprint(ownerIdentity);
+        _mockQuote(ownerFingerprint, 1);
+        bytes32 nonce = keccak256(
+            abi.encode(SESSION_NONCE_DOMAIN, block.chainid, address(sessionRegistry), ownerFingerprint, uint256(1))
+        );
+        CertPubkey memory key = CertPubkey({algo: 0x0023, params: 0x0003, data: _identity(ALGO_ID_ES256, 44).key});
+        vm.mockCall(
+            TPM_ATTESTATION, ITpmAttestation.verifyTpmKeyCertification.selector, abi.encode(key, abi.encodePacked(nonce))
+        );
+        bytes32 reportHash = keccak256(abi.encode(keccak256("CVM_GCP_SEV_AK_CERT_V1"), keccak256("test-leaf")));
+        bytes32 successor = sessionRegistry.rotateKey(
+            predecessor, reportHash, rotation, uint64(block.timestamp + 1 hours), ownerIdentity, hex"01"
+        );
+        assertEq(successor, _sessionId(rotation.tpmQuoteReport, reportHash));
+        assertFalse(sessionRegistry.isSessionActive(predecessor));
+        assertTrue(sessionRegistry.isSessionActive(successor));
+        _assertPolicy(sessionRegistry.getSession(successor), ids);
+    }
+
+    function testGcpSevRotationAlsoRequiresMatchingCertifyExtraData() public {
+        AttestationEvidence memory full = _gcpSevEvidence();
+        PolicyIds memory ids = _gcpSevPolicy(_gcpSevAllowed(), _gcpSevPins(), _staticPcr23Policy());
+        bytes32 predecessor = _registerGcpSev(full, ids);
+        SessionKeyRotationEvidence memory rotation =
+            _rotationEvidence(43, oldAk, oldTpmSigningKey, _identity(ALGO_ID_ES256K, 43));
+        rotation.tpmQuoteReport = full.tpmQuoteReport;
+        _mockQuote(LibKey.computeKeyFingerprint(ownerIdentity), 1);
+        _mockCertifiedKey(_identity(ALGO_ID_ES256, 44));
+        vm.expectPartialRevert(TpmVerifier.QualifyingDataMismatch.selector);
+        sessionRegistry.rotateKey(
+            predecessor, bytes32(0), rotation, uint64(block.timestamp + 1 hours), ownerIdentity, hex"01"
+        );
+    }
+
+    function testGcpSevRequiresMatchingCertifyExtraData() public {
+        AttestationEvidence memory e = _gcpSevEvidence();
+        PolicyIds memory ids = _gcpSevPolicy(_gcpSevAllowed(), _gcpSevPins(), _staticPcr23Policy());
+        CertPubkey memory key = CertPubkey({algo: 0x0023, params: 0x0003, data: oldTpmSigningKey.key});
+        vm.mockCall(
+            TPM_ATTESTATION,
+            ITpmAttestation.verifyTpmKeyCertification.selector,
+            abi.encode(key, abi.encodePacked(bytes32(uint256(1))))
+        );
+        vm.expectPartialRevert(SessionRegistry.QualifyingDataMismatch.selector);
+        _registerGcpSev(e, ids);
+    }
+
+    function _fullLifecycle(uint256 operation, bytes32 predecessor, AttestationEvidence memory e, PolicyIds memory ids)
+        private
+        returns (bytes32)
+    {
+        if (operation == 0) return _registerGcpSev(e, ids);
+        uint64 expiry = uint64(block.timestamp + 1 hours);
+        if (operation == 1) {
+            return sessionRegistry.renewSession(
+                predecessor,
+                e,
+                ids.workloadId,
+                ids.baseImageId,
+                ids.platformProfileId,
+                ids.measurementVariantId,
+                SessionRenewalAuthorization(hex"01", oldTpmSigningKey),
+                expiry,
+                ownerIdentity,
+                hex"01"
+            );
+        }
+        return sessionRegistry.recoverSession(
+            predecessor,
+            e,
+            ids.workloadId,
+            ids.baseImageId,
+            ids.platformProfileId,
+            ids.measurementVariantId,
+            expiry,
+            ownerIdentity,
+            hex"01"
+        );
+    }
+
+    function testMixedGoogleAllowlistsCannotChangePlatformDuringRegistrationRenewalOrRecovery() public {
+        bytes32 predecessor = keccak256("predecessor");
+        bytes32 owner = LibKey.computeKeyFingerprint(ownerIdentity);
+        _seedSession(
+            predecessor,
+            false,
+            uint64(block.timestamp + 1 days),
+            owner,
+            oldAk,
+            oldTpmSigningKey,
+            oldSessionKey,
+            oldPolicy
+        );
+        for (uint256 i; i < 2; ++i) {
+            string memory name = i == 0 ? "gcp-tdx" : "gcp-sev-snp";
+            bytes32[] memory allowed = new bytes32[](2);
+            allowed[0] = keccak256("gcp-sev");
+            allowed[1] = keccak256(bytes(name));
+            PolicyIds memory sev = _gcpSevPolicy(allowed, _gcpSevPins(), _staticPcr23Policy());
+            PolicyIds memory cpu = _gcpPolicy(name, allowed, _gcpSevPins(), _staticPcr23Policy());
+            AttestationEvidence memory e = _gcpSevEvidence();
+            for (uint256 op; op < 3; ++op) {
+                e.teeReport.teeType = TEEType.AmdSev;
+                e.akPubCollateral.akPubCollateralType = AkPubCollateralType.GcpCertChain;
+                vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+                _fullLifecycle(op, predecessor, e, cpu);
+                vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+                _fullLifecycle(op, predecessor, e, oldPolicy);
+                e.teeReport.teeType = i == 0 ? TEEType.IntelTDX : TEEType.AmdSevSnp;
+                vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+                _fullLifecycle(op, predecessor, e, sev);
+                e.akPubCollateral.akPubCollateralType = AkPubCollateralType.AzureMaaJwt;
+                vm.expectRevert(PlatformKinds.PlatformEvidenceMismatch.selector);
+                _fullLifecycle(op, predecessor, e, cpu);
+            }
+        }
+        assertTrue(sessionRegistry.isSessionActive(predecessor));
+        assertEq(sessionRegistry.getNonce(owner), 0);
+    }
+
+    function testLegacyCpuProfilesAcceptRegistrationRenewalAndRecovery() public {
+        bytes32 owner = LibKey.computeKeyFingerprint(ownerIdentity);
+        for (uint8 i; i < 6; ++i) {
+            uint8 marker = i + 20;
+            bytes32 predecessor = keccak256(abi.encode(i));
+            _seedSession(
+                predecessor,
+                false,
+                uint64(block.timestamp + 1 days),
+                owner,
+                oldAk,
+                oldTpmSigningKey,
+                oldSessionKey,
+                oldPolicy
+            );
+            AttestationEvidence memory e = _fullEvidence(marker, _identity(ALGO_ID_ES256K, marker));
+            e.teeReport.teeType = i < 3 ? TEEType.IntelTDX : TEEType.AmdSevSnp;
+            _mockFullEvidence(e, owner, i, oldAk, oldTpmSigningKey, keccak256(e.teeReport.data));
+            assertTrue(sessionRegistry.isSessionActive(_fullLifecycle(i % 3, predecessor, e, oldPolicy)));
+        }
     }
 
     function testGcpSevRequiresImagePcr0AndWorkloadPcr23() public {

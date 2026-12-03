@@ -7,6 +7,7 @@ import {
     PcrBankSelection,
     PcrCommitment,
     PcrPolicyBlock,
+    PcrPolicyBlockMetadata,
     PcrSpec256,
     PcrSpec384,
     PublicIdentity,
@@ -44,6 +45,7 @@ struct TpmCertifyVerificationResult {
     bool valid;
     PublicIdentity certifiedKey;
     bytes32 certifiedKeyFingerprint;
+    bytes extraData;
 }
 
 struct QuoteSelection {
@@ -126,6 +128,67 @@ contract TpmVerifier is TpmBase, OwnableUpgradeable, UUPSUpgradeable {
         __Ownable_init(initialOwner);
     }
 
+    error GcpSevStaticPcr0Required();
+    error GcpSevWorkloadPcr23Required();
+
+    /// @dev Check both AK signatures against the same session inputs. The registry supplies
+    /// the published policy metadata even when the quote backend uses only commitments.
+    function verifySessionTpm(
+        TpmReport calldata quote,
+        TpmReport calldata certify,
+        PublicIdentity calldata ak,
+        bytes32 nonce,
+        TpmVerificationRequest calldata request,
+        PcrPolicyBlockMetadata calldata invariantMetadata,
+        PcrPolicyBlockMetadata calldata variantMetadata,
+        PcrPolicyBlockMetadata calldata workloadMetadata,
+        bool requireGcpSevPins
+    )
+        external
+        returns (TpmQuoteVerificationResult memory quoteResult, TpmCertifyVerificationResult memory certifyResult)
+    {
+        if (requireGcpSevPins) {
+            _requireGcpSevPins(request.invariantPcrPolicy, request.variantPcrPolicy, request.workloadPcrPolicy);
+        }
+        PcrPolicyBlockMetadata memory provider = PcrPolicy.metadataCalldata(request.providerPcrPolicy);
+        bytes32 commitment = PcrPolicy.policyCommitment(
+            invariantMetadata.blockHash, variantMetadata.blockHash, workloadMetadata.blockHash, provider.blockHash
+        );
+        bytes32 selection = PcrPolicy.combinePcrSelect(
+            request.pcrBankSelection, invariantMetadata, variantMetadata, workloadMetadata, provider
+        );
+        quoteResult = verifyTpmQuote(quote, ak, nonce, request, commitment, selection);
+        certifyResult = verifyTpmCertify(certify, ak);
+        if (requireGcpSevPins && (certifyResult.extraData.length != 32 || bytes32(certifyResult.extraData) != nonce)) {
+            revert QualifyingDataMismatch(bytes32(certifyResult.extraData), nonce);
+        }
+    }
+
+    function _requireGcpSevPins(
+        PcrPolicyBlock calldata invariantPolicy,
+        PcrPolicyBlock calldata variantPolicy,
+        PcrPolicyBlock calldata workloadPolicy
+    ) private pure {
+        if (!_hasGcpSevPin(invariantPolicy.pcrSpecs256, 0) && !_hasGcpSevPin(variantPolicy.pcrSpecs256, 0)) {
+            revert GcpSevStaticPcr0Required();
+        }
+        if (!_hasGcpSevPin(workloadPolicy.pcrSpecs256, 23)) revert GcpSevWorkloadPcr23Required();
+    }
+
+    function _hasGcpSevPin(PcrSpec256[] calldata rules, uint8 index) private pure returns (bool) {
+        for (uint256 i; i < rules.length; ++i) {
+            if (rules[i].pcrIndex != index || rules[i].comparison.length != 64) continue;
+            uint256 comparisonType = uint256(bytes32(rules[i].comparison));
+            if (
+                comparisonType == PcrComparison.STATIC
+                    || (index == 23 && comparisonType == PcrComparison.EXTEND_FROM_ZERO)
+            ) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     function verifyTpmQuote(
         TpmReport memory tpmReport,
         PublicIdentity memory akPub,
@@ -184,7 +247,7 @@ contract TpmVerifier is TpmBase, OwnableUpgradeable, UUPSUpgradeable {
         _validateClearBits(certifyEvidence.tpmtPublic);
 
         CertPubkey memory akCertPubkey = LibKey.publicIdentityToCertPubkey(akPub);
-        (CertPubkey memory certifiedPubkey,) = tpmAttestation.verifyTpmKeyCertification(
+        (CertPubkey memory certifiedPubkey, bytes memory extraData) = tpmAttestation.verifyTpmKeyCertification(
             certifyEvidence.tpmsAttest,
             certifyEvidence.tpmSignature,
             certifyEvidence.tpmtPublic,
@@ -193,7 +256,10 @@ contract TpmVerifier is TpmBase, OwnableUpgradeable, UUPSUpgradeable {
         );
         PublicIdentity memory certifiedKey = LibKey.certPubkeyToPublicIdentity(certifiedPubkey);
         result = TpmCertifyVerificationResult({
-            valid: true, certifiedKey: certifiedKey, certifiedKeyFingerprint: LibKey.computeKeyFingerprint(certifiedKey)
+            extraData: extraData,
+            valid: true,
+            certifiedKey: certifiedKey,
+            certifiedKeyFingerprint: LibKey.computeKeyFingerprint(certifiedKey)
         });
     }
 

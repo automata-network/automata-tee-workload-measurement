@@ -47,7 +47,8 @@ contract GcpSevHashHarness is SessionRegistry {
         pure
         returns (bytes32 commitment, bytes32 id)
     {
-        commitment = _gcpSevReportHash(verifiedCollateral);
+        bytes[] memory chain = abi.decode(verifiedCollateral, (bytes[]));
+        commitment = _gcpSevReportHash(chain[0]);
         id = _computeSessionId(keccak256(signature), commitment);
     }
 }
@@ -95,6 +96,7 @@ contract GcpSevSavedVectorsTest is TestSetup {
             verifier.verifyAkCollateral(collateral).akPubFingerprint,
             verifier.validateAkPub(collateral.akPubCollateralType, ak)
         );
+        verifier.requireGcpProductionIdentity(chain[0]);
         bytes memory sig = vectors.readBytes(string.concat(prefix, ".signature"));
         (bool ok,, bytes memory nonce) =
             tpmAttestation.verifyTpmQuote(vectors.readBytes(string.concat(prefix, ".quote")), sig, chain);
@@ -131,6 +133,7 @@ contract GcpSevSavedVectorsTest is TestSetup {
             TpmReport(VerificationBackendType.Solidity, TpmReportType.TpmCertify, abi.encode(cert));
         TpmCertifyVerificationResult memory certified =
             tpm.verifyTpmCertify(report, PublicIdentity(ALGO_ID_ES256, vectors.readBytes(".session.ak")));
+        assertEq(certified.extraData, vectors.readBytes(".session.nonce"));
         assertEq(certified.certifiedKeyFingerprint, vectors.readBytes32(".session.signingKey"));
         PublicIdentity memory sessionKey = PublicIdentity(ALGO_ID_ES256K, vectors.readBytes(".session.sessionKey"));
         bytes32 fingerprint = LibKey.computeKeyFingerprint(sessionKey);
