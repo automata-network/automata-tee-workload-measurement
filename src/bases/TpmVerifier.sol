@@ -178,13 +178,9 @@ contract TpmVerifier is TpmBase, OwnableUpgradeable, UUPSUpgradeable {
     function _hasGcpSevPin(PcrSpec256[] calldata rules, uint8 index) private pure returns (bool) {
         for (uint256 i; i < rules.length; ++i) {
             if (rules[i].pcrIndex != index || rules[i].comparison.length != 64) continue;
-            uint256 comparisonType = uint256(bytes32(rules[i].comparison));
-            if (
-                comparisonType == PcrComparison.STATIC
-                    || (index == 23 && comparisonType == PcrComparison.EXTEND_FROM_ZERO)
-            ) {
-                return true;
-            }
+            (uint256 comparisonType, bytes32 value) = abi.decode(rules[i].comparison, (uint256, bytes32));
+            if (comparisonType == PcrComparison.STATIC && (index != 23 || value != bytes32(0))) return true;
+            if (index == 23 && comparisonType == PcrComparison.EXTEND_FROM_ZERO) return true;
         }
         return false;
     }
