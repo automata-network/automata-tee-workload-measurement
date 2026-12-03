@@ -11,6 +11,7 @@ import {AmdSnpPolicy} from "../src/lib/AmdSnpPolicy.sol";
 import {Attribute, AttributeRequirement} from "../src/types/Common.sol";
 import {TEEType} from "../src/types/Evidence.sol";
 import {
+    PLATFORM_PROFILES_ALLOWED,
     TEE_ATTRIBUTE_AMD_SEV_SNP_DEBUG,
     TEE_ATTRIBUTE_AMD_SEV_SNP_DEBUG_BIT,
     TEE_ATTRIBUTE_AMD_SEV_SNP_TCB_MINIMUM,
@@ -41,6 +42,33 @@ contract TeeSecurityPolicyVerifierTest is Test {
             address(new ERC1967Proxy(address(implementation), abi.encodeCall(implementation.initialize, (OWNER))))
         );
         verifier = new TeeSecurityPolicyVerifier(registry);
+    }
+
+    function testGcpSevOptInStillRequiresMatchingPublishedAttribute() public {
+        VerifiedTeePolicyInputs memory inputs;
+        inputs.teeType = TEEType.AmdSev;
+        Attribute[] memory none = new Attribute[](0);
+        bytes32[] memory allowed = new bytes32[](1);
+        allowed[0] = keccak256("gcp-sev");
+        AttributeRequirement[] memory requirements = new AttributeRequirement[](1);
+        requirements[0] = AttributeRequirement(PLATFORM_PROFILES_ALLOWED, allowed);
+
+        vm.expectRevert(
+            abi.encodeWithSelector(TeeSecurityPolicyVerifier.AttributeNotFound.selector, PLATFORM_PROFILES_ALLOWED)
+        );
+        verifier.verifyTeePolicy(inputs, none, none, requirements);
+        Attribute[] memory attributes = new Attribute[](1);
+        attributes[0] = Attribute(PLATFORM_PROFILES_ALLOWED, keccak256("gcp-tdx"));
+        vm.expectRevert(
+            abi.encodeWithSelector(
+                TeeSecurityPolicyVerifier.AttributeValueNotAllowed.selector,
+                PLATFORM_PROFILES_ALLOWED,
+                keccak256("gcp-tdx")
+            )
+        );
+        verifier.verifyTeePolicy(inputs, attributes, none, requirements);
+        attributes[0].value = keccak256("gcp-sev");
+        verifier.verifyTeePolicy(inputs, attributes, none, requirements);
     }
 
     function testVerifyAmdSnpMitigationVectorsRequireVersionFiveAndAllRequiredBits() public {

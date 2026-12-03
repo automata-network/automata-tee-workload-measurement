@@ -107,6 +107,9 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
     error BaseImageNotActive(bytes32 baseImageId);
     error BaseImageNotAllowed(bytes32 baseImageId);
     error TeeVerificationFailed();
+    error InvalidGcpSevEvidence();
+    error GcpSevStaticPcr0Required();
+    error GcpSevWorkloadPcr23Required();
     error UnsupportedAzureTeeType(TEEType teeType);
     error AzureMaaTeeTypeMismatch(TEEType teeReportType, TEEType maaTeeType);
     error AzureTeeReportDataTooShort(uint256 actualLength, uint256 minRequired);
@@ -486,8 +489,19 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         bytes32 ownerFingerprint,
         PolicyContext memory policyContext
     ) private returns (AttestationResult memory result) {
-        TeeVerificationResult memory teeResult = teeVerifier.verifyTeeReport(evidence.teeReport);
-        if (!teeResult.valid) revert TeeVerificationFailed();
+        bool plainSev = evidence.teeReport.teeType == TEEType.AmdSev;
+        TeeVerificationResult memory teeResult;
+        if (plainSev) {
+            if (
+                evidence.akPubCollateral.akPubCollateralType != AkPubCollateralType.GcpCertChain
+                    || evidence.teeReport.verificationBackendType != VerificationBackendType.Solidity
+                    || evidence.teeReport.data.length != 0
+            ) revert InvalidGcpSevEvidence();
+            teeResult.teeType = TEEType.AmdSev;
+        } else {
+            teeResult = teeVerifier.verifyTeeReport(evidence.teeReport);
+            if (!teeResult.valid) revert TeeVerificationFailed();
+        }
         _verifyTeeSecurityPolicy(teeResult, policyContext);
 
         bytes32 expectedQualifyingData = _expectedQualifyingData(ownerFingerprint);
@@ -497,6 +511,10 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
             akCollateralVerifier.verifyAkCollateral(evidence.akPubCollateral);
         if (collateralResult.akPubFingerprint != akPubFingerprint) {
             revert AttestationKeyFingerprintMismatch(collateralResult.akPubFingerprint, akPubFingerprint);
+        }
+
+        if (plainSev) {
+            teeResult.teeReportBytesHash = _gcpSevReportHash(evidence.akPubCollateral.data);
         }
 
         PcrPolicyBlock memory providerPcrPolicy = _verifyProviderEvidence(
@@ -510,6 +528,20 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         TpmVerificationRequest memory request = _buildTpmVerificationRequest(
             policyContext, providerPcrPolicy, evidence.tpmQuoteReport.verificationBackendType
         );
+        if (plainSev) {
+            // ZK requests carry only commitments. Load the signed policy to check the rule kinds.
+            if (evidence.tpmQuoteReport.verificationBackendType != VerificationBackendType.Solidity) {
+                ResolvedPcrPolicy memory policy = _loadResolvedPcrPolicy(
+                    policyContext.workloadId,
+                    policyContext.baseImageId,
+                    policyContext.platformProfileId,
+                    policyContext.measurementVariantId
+                );
+                _requireGcpSevPins(policy.invariantPcrPolicy, policy.variantPcrPolicy, policy.workloadPcrPolicy);
+            } else {
+                _requireGcpSevPins(request.invariantPcrPolicy, request.variantPcrPolicy, request.workloadPcrPolicy);
+            }
+        }
         TpmQuoteVerificationResult memory quoteResult = tpmVerifier.verifyTpmQuote(
             evidence.tpmQuoteReport,
             evidence.akPub,
@@ -587,6 +619,7 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
             if (policyContext.pcrBankSelection == PcrBankSelection.Sha384) {
                 revert GcpSha256PolicyBankRequired(policyContext.pcrBankSelection);
             }
+            if (teeResult.teeType == TEEType.AmdSev) return providerPcrPolicy;
             bytes32 extendValue = teeVerifier.deriveGcpPcr15ExtendValue(teeResult);
             return _gcpProviderPcrPolicy(extendValue);
         }
@@ -789,6 +822,31 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
             request.variantPcrPolicy = _emptyProviderPcrPolicy();
             request.workloadPcrPolicy = _emptyProviderPcrPolicy();
         }
+    }
+
+    function _requireGcpSevPins(
+        PcrPolicyBlock memory invariantPolicy,
+        PcrPolicyBlock memory variantPolicy,
+        PcrPolicyBlock memory workloadPolicy
+    ) private pure {
+        if (!_hasGcpSevPin(invariantPolicy.pcrSpecs256, 0) && !_hasGcpSevPin(variantPolicy.pcrSpecs256, 0)) {
+            revert GcpSevStaticPcr0Required();
+        }
+        if (!_hasGcpSevPin(workloadPolicy.pcrSpecs256, 23)) revert GcpSevWorkloadPcr23Required();
+    }
+
+    function _hasGcpSevPin(PcrSpec256[] memory rules, uint8 index) private pure returns (bool) {
+        for (uint256 i; i < rules.length; ++i) {
+            if (rules[i].pcrIndex != index || rules[i].comparison.length != 64) continue;
+            uint256 comparisonType = uint256(bytes32(rules[i].comparison));
+            if (
+                comparisonType == PcrComparison.STATIC
+                    || (index == 23 && comparisonType == PcrComparison.EXTEND_FROM_ZERO)
+            ) {
+                return true;
+            }
+        }
+        return false;
     }
 
     function _expectedTpmPolicy(PolicyContext memory context, PcrPolicyBlock memory providerPcrPolicy)
@@ -1066,7 +1124,13 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         _requireSignature(ownerIdentity, message, ownerSignature);
     }
 
-    function _computeSessionId(bytes32 tpmSignatureHash, bytes32 teeReportBytesHash) private pure returns (bytes32) {
+    /// @dev The caller must first verify this exact GcpCertChain and match its leaf key to the quote AK.
+    function _gcpSevReportHash(bytes calldata verifiedCollateral) internal pure returns (bytes32) {
+        bytes[] memory chain = abi.decode(verifiedCollateral, (bytes[]));
+        return keccak256(abi.encode(keccak256("CVM_GCP_SEV_AK_CERT_V1"), keccak256(chain[0])));
+    }
+
+    function _computeSessionId(bytes32 tpmSignatureHash, bytes32 teeReportBytesHash) internal pure returns (bytes32) {
         return keccak256(abi.encode(SESSION_DOMAIN, tpmSignatureHash, teeReportBytesHash));
     }
 

@@ -9,7 +9,9 @@ enum TEEType {
     /// @dev Intel Trust Domain Extensions (TDX)
     IntelTDX,
     /// @dev AMD Secure Encrypted Virtualization - Secure Nested Paging (SEV-SNP)
-    AmdSevSnp
+    AmdSevSnp,
+    /// @dev AMD SEV without an SNP report. Requires a supported provider evidence path.
+    AmdSev
 }
 
 /// @notice Backend used to verify TEE attestation reports

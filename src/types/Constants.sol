@@ -18,6 +18,7 @@ bytes32 constant SESSION_RENEW_DOMAIN = keccak256("CVM_SESSION_RENEW_V1");
 /// @dev Domain separator for base image ID computation
 bytes32 constant BASEIMAGE_DOMAIN = keccak256("CVM_BASEIMAGE_V1");
 /// @dev Domain separator for platform profile ID computation
+bytes32 constant PLATFORM_PROFILES_ALLOWED = keccak256("atakit.attestation.v1.tee.platform-profiles.allowed");
 bytes32 constant PLATFORM_PROFILE_DOMAIN = keccak256("CVM_PLATFORM_PROFILE_V1");
 /// @dev Domain separator for measurement variant key computation
 bytes32 constant PLATFORM_VARIANT_DOMAIN = keccak256("CVM_PLATFORM_VARIANT_V1");

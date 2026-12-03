@@ -61,6 +61,7 @@ import {
     ALGO_ID_ES256K,
     ALGO_ID_RS256,
     DELEGATION_DOMAIN,
+    PLATFORM_PROFILES_ALLOWED,
     PLATFORM_PROFILE_DOMAIN,
     PLATFORM_VARIANT_DOMAIN,
     SESSION_DOMAIN,
@@ -1749,6 +1750,147 @@ contract SessionLifecycleTest is Test {
         rules[0] = PcrSpec256({pcrIndex: 23, comparison: abi.encode(uint16(0), bytes32(0))});
     }
 
+    function _gcpSevPolicy(bytes32[] memory allowed, PcrSpec256[] memory imageRules, PcrSpec256[] memory workloadRules)
+        private
+        returns (PolicyIds memory ids)
+    {
+        (BaseImageSpec memory image, PlatformProfile memory profile, MeasurementVariant memory variant) = baseImageRegistry.getVariant(
+            oldPolicy.baseImageId, oldPolicy.platformProfileId, oldPolicy.measurementVariantId
+        );
+        image.version = vm.toString(++nextTeePolicyVersion);
+        profile.name = "gcp-sev";
+        profile.attributes = new Attribute[](1);
+        profile.attributes[0] = Attribute(PLATFORM_PROFILES_ALLOWED, keccak256("gcp-sev"));
+        profile.invariantPcrPolicy.pcrSpecs256 = imageRules;
+        PlatformProfile[] memory profiles = new PlatformProfile[](1);
+        profiles[0] = profile;
+        MeasurementVariant[][] memory variants = new MeasurementVariant[][](1);
+        variants[0] = new MeasurementVariant[](1);
+        variants[0][0] = variant;
+        uint64 expiry = uint64(block.timestamp + 1 hours);
+        ids.baseImageId = baseImageRegistry.registerBaseImage(image, profiles, variants, expiry, ownerIdentity, hex"01");
+        ids.platformProfileId = keccak256(abi.encode(PLATFORM_PROFILE_DOMAIN, ids.baseImageId, profile.name));
+        ids.measurementVariantId = keccak256(abi.encode(PLATFORM_VARIANT_DOMAIN, ids.platformProfileId, variant.name));
+
+        WorkloadSpec memory workload = workloadRegistry.getWorkload(oldPolicy.workloadId);
+        workload.version = image.version;
+        workload.baseImageIds[0] = ids.baseImageId;
+        workload.requirements = new AttributeRequirement[](1);
+        workload.requirements[0] = AttributeRequirement(PLATFORM_PROFILES_ALLOWED, allowed);
+        workload.workloadPcrPolicy.pcrSpecs256 = workloadRules;
+        ids.workloadId = workloadRegistry.registerWorkload(workload, expiry, ownerIdentity, hex"01");
+    }
+
+    function _gcpSevEvidence() private returns (AttestationEvidence memory evidence) {
+        evidence = _fullEvidence(42, oldSessionKey);
+        evidence.teeReport = TeeReport(VerificationBackendType.Solidity, TEEType.AmdSev, "");
+        bytes[] memory chain = new bytes[](1);
+        chain[0] = bytes("test-leaf");
+        evidence.akPubCollateral =
+            AkPubCollateral(AkPubCollateralType.GcpCertChain, VerificationBackendType.Solidity, abi.encode(chain));
+        PcrValue256[] memory values = new PcrValue256[](2);
+        values[0] = PcrValue256(0, keccak256("firmware"), new bytes32[](0));
+        values[1] = PcrValue256(23, bytes32(0), new bytes32[](0));
+        evidence.tpmQuoteReport =
+            _quoteReport(42, values, hex"010080", sha256(abi.encode(values[0].value, values[1].value)));
+        _mockFullEvidence(evidence, LibKey.computeKeyFingerprint(ownerIdentity), 0, oldAk, oldTpmSigningKey, bytes32(0));
+        // Plain SEV must never use the CPU verifier or derive a provider PCR15.
+        vm.mockCallRevert(TEE_VERIFIER, ITeeVerifier.verifyTeeReport.selector, bytes("unexpected CPU report"));
+        vm.mockCallRevert(TEE_VERIFIER, ITeeVerifier.deriveGcpPcr15ExtendValue.selector, bytes("unexpected PCR15"));
+    }
+
+    function _registerGcpSev(AttestationEvidence memory evidence, PolicyIds memory ids) private returns (bytes32) {
+        return sessionRegistry.registerSession(
+            evidence,
+            ids.workloadId,
+            ids.baseImageId,
+            ids.platformProfileId,
+            ids.measurementVariantId,
+            uint64(block.timestamp + 1 hours),
+            ownerIdentity,
+            hex"01"
+        );
+    }
+
+    function _gcpSevPins() private pure returns (PcrSpec256[] memory rules) {
+        rules = new PcrSpec256[](1);
+        rules[0] = PcrSpec256(0, abi.encode(uint16(0), keccak256("firmware")));
+    }
+
+    function _gcpSevAllowed() private pure returns (bytes32[] memory allowed) {
+        allowed = new bytes32[](1);
+        allowed[0] = keccak256("gcp-sev");
+    }
+
+    function testGcpSevRegistersWithExplicitProfileAndSignedPcrPins() public {
+        AttestationEvidence memory e = _gcpSevEvidence();
+        PolicyIds memory ids = _gcpSevPolicy(_gcpSevAllowed(), _gcpSevPins(), _staticPcr23Policy());
+        vm.expectCall(TEE_VERIFIER, abi.encodeWithSelector(ITeeVerifier.verifyTeeReport.selector), uint64(0));
+        vm.expectCall(TEE_VERIFIER, abi.encodeWithSelector(ITeeVerifier.deriveGcpPcr15ExtendValue.selector), uint64(0));
+        bytes32 expected = _sessionId(
+            e.tpmQuoteReport, keccak256(abi.encode(keccak256("CVM_GCP_SEV_AK_CERT_V1"), keccak256("test-leaf")))
+        );
+        assertEq(_registerGcpSev(e, ids), expected);
+        assertEq(sessionRegistry.getSession(expected).platformProfileId, ids.platformProfileId);
+    }
+
+    function testGcpSevRequiresAllowedProfile() public {
+        AttestationEvidence memory e = _gcpSevEvidence();
+        vm.expectRevert(TeeSecurityPolicyVerifier.GcpSevRequiresWorkloadOptIn.selector);
+        _registerGcpSev(e, oldPolicy);
+        PolicyIds memory empty = _gcpSevPolicy(new bytes32[](0), _gcpSevPins(), _staticPcr23Policy());
+        vm.expectRevert(TeeSecurityPolicyVerifier.GcpSevRequiresWorkloadOptIn.selector);
+        _registerGcpSev(e, empty);
+        bytes32[] memory allowed = _gcpSevAllowed();
+        allowed[0] = keccak256("gcp-tdx");
+        PolicyIds memory excluded = _gcpSevPolicy(allowed, _gcpSevPins(), _staticPcr23Policy());
+        vm.expectRevert(TeeSecurityPolicyVerifier.GcpSevRequiresWorkloadOptIn.selector);
+        _registerGcpSev(e, excluded);
+    }
+
+    function testGcpSevRequiresExactProviderAndEmptyRawCpuReport() public {
+        AttestationEvidence memory e = _gcpSevEvidence();
+        e.teeReport.data = hex"01";
+        vm.expectRevert(SessionRegistry.InvalidGcpSevEvidence.selector);
+        _registerGcpSev(e, oldPolicy);
+        e.teeReport.data = "";
+        e.teeReport.verificationBackendType = VerificationBackendType.ZkSuccinct;
+        vm.expectRevert(SessionRegistry.InvalidGcpSevEvidence.selector);
+        _registerGcpSev(e, oldPolicy);
+        e.teeReport.verificationBackendType = VerificationBackendType.Solidity;
+        e.akPubCollateral.akPubCollateralType = AkPubCollateralType.AzureMaaJwt;
+        vm.expectRevert(SessionRegistry.InvalidGcpSevEvidence.selector);
+        _registerGcpSev(e, oldPolicy);
+    }
+
+    function testGcpSevRequiresImagePcr0AndWorkloadPcr23() public {
+        AttestationEvidence memory e = _gcpSevEvidence();
+        bytes32[] memory allowed = _gcpSevAllowed();
+        PolicyIds memory ids = _gcpSevPolicy(allowed, _staticPcr23Policy(), _gcpSevPins());
+        vm.expectRevert(SessionRegistry.GcpSevStaticPcr0Required.selector);
+        _registerGcpSev(e, ids);
+        PcrSpec256[] memory rules = _gcpSevPins();
+        rules[0].comparison = abi.encode(uint16(4), keccak256("firmware"));
+        ids = _gcpSevPolicy(allowed, rules, _staticPcr23Policy());
+        vm.expectRevert(SessionRegistry.GcpSevStaticPcr0Required.selector);
+        _registerGcpSev(e, ids);
+        ids = _gcpSevPolicy(allowed, _gcpSevPins(), new PcrSpec256[](0));
+        vm.expectRevert(SessionRegistry.GcpSevWorkloadPcr23Required.selector);
+        _registerGcpSev(e, ids);
+        e.tpmQuoteReport.verificationBackendType = VerificationBackendType.ZkSuccinct;
+        vm.expectRevert(SessionRegistry.GcpSevWorkloadPcr23Required.selector);
+        _registerGcpSev(e, ids);
+    }
+
+    function testGcpSevRejectsWrongSignedPcr0() public {
+        AttestationEvidence memory e = _gcpSevEvidence();
+        PcrSpec256[] memory rules = _gcpSevPins();
+        rules[0].comparison = abi.encode(uint16(0), keccak256("different firmware"));
+        PolicyIds memory ids = _gcpSevPolicy(_gcpSevAllowed(), rules, _staticPcr23Policy());
+        vm.expectPartialRevert(TpmVerifier.PcrStaticMismatch256.selector);
+        _registerGcpSev(e, ids);
+    }
+
     function _rotationEvidence(
         uint8 marker,
         PublicIdentity memory akPub,
@@ -1768,6 +1910,14 @@ contract SessionLifecycleTest is Test {
     function _quoteReport(uint8 marker) private pure returns (TpmReport memory) {
         PcrValue256[] memory pcrValues256 = new PcrValue256[](1);
         pcrValues256[0] = PcrValue256({pcrIndex: 23, value: bytes32(0), eventLogHashes: new bytes32[](0)});
+        return _quoteReport(marker, pcrValues256, hex"000080", sha256(abi.encode(bytes32(0))));
+    }
+
+    function _quoteReport(uint8 marker, PcrValue256[] memory pcrValues256, bytes3 selection, bytes32 digest)
+        private
+        pure
+        returns (TpmReport memory)
+    {
         bytes memory tpmsAttest = abi.encodePacked(
             bytes4(uint32(0xff544347)),
             bytes2(uint16(0x8018)),
@@ -1782,9 +1932,9 @@ contract SessionLifecycleTest is Test {
             bytes4(uint32(1)),
             bytes2(uint16(0x000b)),
             bytes1(uint8(3)),
-            bytes3(uint24(0x000080)),
+            selection,
             bytes2(uint16(32)),
-            sha256(abi.encodePacked(bytes32(0)))
+            digest
         );
         TpmQuoteEvidence memory quote = TpmQuoteEvidence({
             tpmsAttest: tpmsAttest,

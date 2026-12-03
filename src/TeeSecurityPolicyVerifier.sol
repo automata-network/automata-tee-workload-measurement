@@ -8,6 +8,7 @@ import {
 } from "./interfaces/registries/IAmdSnpSecurityPolicyRegistry.sol";
 import {Attribute, AttributeRequirement} from "./types/Common.sol";
 import {
+    PLATFORM_PROFILES_ALLOWED,
     TEE_ATTRIBUTE_AMD_SEV_SNP_DEBUG,
     TEE_ATTRIBUTE_AMD_SEV_SNP_MIGRATE_MA,
     TEE_ATTRIBUTE_AMD_SEV_SNP_TCB_MINIMUM,
@@ -42,6 +43,7 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
     error InvalidPackedTeeAttributeRequirementLength(bytes32 key, uint256 actualLength);
     error InvalidCpuidTcbPolicyMarker(bytes32 actualValue);
     error ConflictingCpuidTcbPolicy();
+    error GcpSevRequiresWorkloadOptIn();
     error BaseImageOnlyAttributeRequirement(bytes32 key);
 
     bytes16 private constant HEX_DIGITS = "0123456789abcdef";
@@ -63,6 +65,9 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
                 revert BaseImageOnlyAttributeRequirement(requirements[i].key);
             }
         }
+        if (inputs.teeType == TEEType.AmdSev) {
+            _requireGcpSevWorkloadOptIn(requirements);
+        }
         _verifyGenericAttributes(profileAttributes, variantAttributes, requirements);
 
         if (inputs.teeType == TEEType.IntelTDX) {
@@ -70,7 +75,20 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
             return;
         }
 
-        _verifyAmdSevSnpPolicy(inputs, profileAttributes, variantAttributes, requirements);
+        if (inputs.teeType == TEEType.AmdSevSnp) {
+            _verifyAmdSevSnpPolicy(inputs, profileAttributes, variantAttributes, requirements);
+        }
+    }
+
+    function _requireGcpSevWorkloadOptIn(AttributeRequirement[] calldata requirements) private pure {
+        for (uint256 i; i < requirements.length; ++i) {
+            if (requirements[i].key != PLATFORM_PROFILES_ALLOWED) continue;
+            bytes32[] calldata values = requirements[i].allowedValues;
+            for (uint256 j; j < values.length; ++j) {
+                if (values[j] == keccak256("gcp-sev")) return;
+            }
+        }
+        revert GcpSevRequiresWorkloadOptIn();
     }
 
     function _verifyIntelTdxPolicy(
