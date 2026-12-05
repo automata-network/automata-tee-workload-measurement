@@ -10,9 +10,9 @@ use tracing::info;
 use crate::base_image_registry::BaseImageRegistry;
 use crate::stubs::SessionRegistry::{CVMSession, SessionRegistryEvents, SessionRegistryInstance};
 use crate::stubs::{
-    AmdSevSnpZkEvidence, AttestationEvidence, IntelTdxDcapZkEvidence, ProgramBoundZkProof,
-    PublicIdentity, SessionKeyRotationEvidence, SessionRenewalAuthorization, TeeReport,
-    TpmQuoteEvidence, TpmQuoteJournalV1, TpmReport, op_expires_at, sign_message,
+    AkPubCollateral, AmdSevSnpZkEvidence, AttestationEvidence, IntelTdxDcapZkEvidence,
+    ProgramBoundZkProof, PublicIdentity, SessionKeyRotationEvidence, SessionRenewalAuthorization,
+    TeeReport, TpmQuoteEvidence, TpmQuoteJournalV1, TpmReport, op_expires_at, sign_message,
 };
 use crate::types::{AppRef, LifecycleSessionResponse, RegisterSessionResponse, RotateKeyResponse};
 use crate::workload_registry::WorkloadRegistry;
@@ -75,8 +75,7 @@ impl SessionRegistry {
 
         // Get chain ID
         let chain_id = self.stub.provider().chain_id();
-        let session_id =
-            compute_session_id_from_parts(&evidence.tpm_quote_report, &evidence.tee_report)?;
+        let session_id = compute_session_id_from_evidence(&evidence)?;
         let workload_id = WorkloadRegistry::get_workload_id(&workload_ref);
         let base_image_id = BaseImageRegistry::get_image_id(&base_image_ref);
         // sessionKeyFingerprint = LibKey.computeKeyFingerprint(evidence.sessionKey); the contract
@@ -209,8 +208,7 @@ impl SessionRegistry {
         owner_identity: PublicIdentity,
         owner_signature: Bytes,
     ) -> Result<RegisterSessionResponse> {
-        let session_id =
-            compute_session_id_from_parts(&evidence.tpm_quote_report, &evidence.tee_report)?;
+        let session_id = compute_session_id_from_evidence(&evidence)?;
 
         let contract_evidence = evidence.try_into()?;
 
@@ -540,6 +538,9 @@ pub fn compute_tee_report_hash(tee_report: &TeeReport) -> Result<B256> {
             );
             Ok(keccak256(evidence.rawReport))
         }
+        2 => anyhow::bail!(
+            "plain AMD SEV requires AK collateral; use compute_session_id_from_evidence"
+        ),
         value => anyhow::bail!("Invalid TEEType value: {value}"),
     }
 }
@@ -662,6 +663,35 @@ fn compute_tpm_signature_hash(tpm_quote_report: &TpmReport) -> Result<B256> {
     }
 }
 
+/// Predict the registration ID. The registry authenticates the supplied evidence on submission.
+pub fn compute_session_id_from_evidence(evidence: &AttestationEvidence) -> Result<B256> {
+    let report = &evidence.tee_report;
+    if report.tee_type != 2 {
+        return compute_session_id_from_parts(&evidence.tpm_quote_report, report);
+    }
+    let hash = gcp_sev_report_hash(report, &evidence.ak_pub_collateral)?;
+    compute_new_session_id(hash, &evidence.tpm_quote_report)
+}
+
+fn gcp_sev_report_hash(report: &TeeReport, collateral: &AkPubCollateral) -> Result<B256> {
+    anyhow::ensure!(
+        report.tee_type == 2
+            && report.verification_backend_type == 0
+            && report.data.is_empty()
+            && collateral.ak_pub_collateral_type == 1
+            && collateral.verification_backend_type == 0,
+        "plain AMD SEV requires an empty raw report and a Google certificate chain"
+    );
+    let chain = Vec::<Bytes>::abi_decode(&collateral.data)
+        .context("invalid Google certificate chain encoding")?;
+    let leaf = chain
+        .first()
+        .context("missing Google AK leaf certificate")?;
+    Ok(keccak256(
+        (keccak256(b"CVM_GCP_SEV_AK_CERT_V1"), keccak256(leaf)).abi_encode_params(),
+    ))
+}
+
 /// Compute sessionId from the raw TPM quote report data and the TEE report.
 ///
 /// This is useful when you have the raw bytes directly. `tee_report` is taken whole (not
@@ -712,6 +742,31 @@ mod tests {
     };
     use alloy::primitives::{B256, Bytes, keccak256};
     use alloy::sol_types::SolValue;
+
+    #[test]
+    fn gcp_sev_hashes_only_the_leaf_and_requires_the_google_pair() {
+        let report = TeeReport {
+            tee_type: 2,
+            verification_backend_type: 0,
+            data: Bytes::new(),
+        };
+        let leaf = Bytes::from_static(b"test-leaf");
+        let mut collateral = super::AkPubCollateral {
+            ak_pub_collateral_type: 1,
+            verification_backend_type: 0,
+            data: vec![leaf.clone(), Bytes::from_static(b"issuer")]
+                .abi_encode()
+                .into(),
+        };
+        let expected =
+            keccak256((keccak256(b"CVM_GCP_SEV_AK_CERT_V1"), keccak256(&leaf)).abi_encode_params());
+        assert_eq!(
+            super::gcp_sev_report_hash(&report, &collateral).unwrap(),
+            expected
+        );
+        collateral.ak_pub_collateral_type = 0;
+        assert!(super::gcp_sev_report_hash(&report, &collateral).is_err());
+    }
 
     #[test]
     fn amd_sev_snp_hashes_the_exact_raw_report() {

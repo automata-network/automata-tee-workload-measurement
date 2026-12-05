@@ -2,7 +2,7 @@
   "lib/automata-tpm-attestation": {
     "branch": {
       "name": "DEV-4523/tpm2_certify",
-      "rev": "5e7ec97f57dd9c55cacfe7b9b9ac4462947ae7c2"
+      "rev": "5b582bf1c9f8ec6550fa5b021fcacb6068f8baff"
     }
   },
   "lib/forge-std": {

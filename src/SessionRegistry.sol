@@ -31,6 +31,7 @@ import {
     AttestationEvidence,
     SessionKeyRotationEvidence,
     SessionRenewalAuthorization,
+    TpmReport,
     TEEType,
     TeeVerificationResult,
     VerificationBackendType
@@ -49,9 +50,9 @@ import {
 } from "./types/Constants.sol";
 import {LibBytes} from "./lib/LibBytes.sol";
 import {Bytes48} from "./lib/LibBytes.sol";
+import {PlatformKind, PlatformKinds} from "./lib/PlatformKinds.sol";
 import {LibKey} from "./lib/LibKey.sol";
 import {PcrComparison} from "./lib/PcrComparison.sol";
-import {PcrPolicy} from "./lib/PcrPolicy.sol";
 import {OwnableUpgradeable} from "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
 import {UUPSUpgradeable} from "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 
@@ -107,6 +108,9 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
     error BaseImageNotActive(bytes32 baseImageId);
     error BaseImageNotAllowed(bytes32 baseImageId);
     error TeeVerificationFailed();
+    error InvalidGcpSevEvidence();
+    error GcpSevStaticPcr0Required();
+    error GcpSevWorkloadPcr23Required();
     error UnsupportedAzureTeeType(TEEType teeType);
     error AzureMaaTeeTypeMismatch(TEEType teeReportType, TEEType maaTeeType);
     error AzureTeeReportDataTooShort(uint256 actualLength, uint256 minRequired);
@@ -409,11 +413,6 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         PcrPolicyBlockMetadata workloadPcrPolicyMetadata;
     }
 
-    struct ExpectedTpmPolicy {
-        bytes32 policyCommitment;
-        bytes32 pcrSelect;
-    }
-
     struct SessionParams {
         bytes32 sessionId;
         bytes32 ownerFingerprint;
@@ -486,10 +485,7 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         bytes32 ownerFingerprint,
         PolicyContext memory policyContext
     ) private returns (AttestationResult memory result) {
-        TeeVerificationResult memory teeResult = teeVerifier.verifyTeeReport(evidence.teeReport);
-        if (!teeResult.valid) revert TeeVerificationFailed();
-        _verifyTeeSecurityPolicy(teeResult, policyContext);
-
+        PlatformKind kind = _resolvePlatformKind(policyContext, evidence);
         bytes32 expectedQualifyingData = _expectedQualifyingData(ownerFingerprint);
         bytes32 akPubFingerprint =
             akCollateralVerifier.validateAkPub(evidence.akPubCollateral.akPubCollateralType, evidence.akPub);
@@ -499,26 +495,73 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
             revert AttestationKeyFingerprintMismatch(collateralResult.akPubFingerprint, akPubFingerprint);
         }
 
-        PcrPolicyBlock memory providerPcrPolicy = _verifyProviderEvidence(
-            evidence.akPubCollateral.akPubCollateralType,
-            teeResult,
-            collateralResult,
+        TeeVerificationResult memory teeResult;
+        PcrPolicyBlock memory providerPcrPolicy;
+        if (kind == PlatformKind.GcpSev) {
+            (teeResult, providerPcrPolicy) = _verifyGcpSev(evidence, policyContext);
+        } else if (kind == PlatformKind.GcpTdx) {
+            (teeResult, providerPcrPolicy) = _verifyGcpTdx(evidence, policyContext);
+        } else if (kind == PlatformKind.GcpSevSnp) {
+            (teeResult, providerPcrPolicy) = _verifyGcpSevSnp(evidence, policyContext);
+        } else if (kind == PlatformKind.AzureTdx) {
+            (teeResult, providerPcrPolicy) = _verifyAzureTdx(evidence, collateralResult);
+        } else if (kind == PlatformKind.AzureSevSnp) {
+            (teeResult, providerPcrPolicy) = _verifyAzureSevSnp(evidence, collateralResult);
+        } else {
+            (teeResult, providerPcrPolicy) =
+                _verifyAwsSevSnp(evidence, collateralResult, policyContext, expectedQualifyingData);
+        }
+
+        _verifyTeeSecurityPolicy(kind, teeResult, policyContext);
+        return _finalizeAttestation(
+            evidence,
+            ownerFingerprint,
             policyContext,
+            kind,
+            teeResult.teeReportBytesHash,
+            providerPcrPolicy,
+            collateralResult,
             expectedQualifyingData
         );
-        ExpectedTpmPolicy memory expectedTpmPolicy = _expectedTpmPolicy(policyContext, providerPcrPolicy);
-        TpmVerificationRequest memory request = _buildTpmVerificationRequest(
-            policyContext, providerPcrPolicy, evidence.tpmQuoteReport.verificationBackendType
-        );
-        TpmQuoteVerificationResult memory quoteResult = tpmVerifier.verifyTpmQuote(
+    }
+
+    function _resolvePlatformKind(PolicyContext memory context, AttestationEvidence calldata evidence)
+        private
+        view
+        returns (PlatformKind)
+    {
+        (bool found, PlatformKind selected) =
+            teeSecurityPolicyVerifier.publishedPlatformKind(context.platformAttributes, context.variantAttributes);
+        PlatformKind measured =
+            PlatformKinds.evidenceKind(evidence.akPubCollateral.akPubCollateralType, evidence.teeReport.teeType);
+        if (found) {
+            if (selected != measured) revert PlatformKinds.PlatformEvidenceMismatch();
+            return selected;
+        }
+        if (measured == PlatformKind.GcpSev) revert PlatformKinds.PlatformEvidenceMismatch();
+        return measured;
+    }
+
+    function _finalizeAttestation(
+        AttestationEvidence calldata evidence,
+        bytes32 ownerFingerprint,
+        PolicyContext memory policyContext,
+        PlatformKind kind,
+        bytes32 reportHash,
+        PcrPolicyBlock memory providerPcrPolicy,
+        AkCollateralVerificationResult memory collateralResult,
+        bytes32 expectedQualifyingData
+    ) private returns (AttestationResult memory) {
+        (TpmQuoteVerificationResult memory quoteResult, TpmCertifyVerificationResult memory certifyResult) = _verifySessionTpm(
             evidence.tpmQuoteReport,
+            evidence.tpmCertifyReport,
             evidence.akPub,
             expectedQualifyingData,
-            request,
-            expectedTpmPolicy.policyCommitment,
-            expectedTpmPolicy.pcrSelect
+            policyContext,
+            providerPcrPolicy,
+            kind == PlatformKind.GcpSev
         );
-        if (evidence.akPubCollateral.akPubCollateralType == AkPubCollateralType.AwsNitroTpmProof) {
+        if (kind == PlatformKind.AwsSevSnp) {
             if (
                 quoteResult.pcrCommitment.pcrSelect != collateralResult.pcrCommitment.pcrSelect
                     || quoteResult.pcrCommitment.pcrDigest != collateralResult.pcrCommitment.pcrDigest
@@ -533,25 +576,25 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         }
 
         _advanceOwnerNonce(ownerFingerprint);
-        TpmCertifyVerificationResult memory certifyResult =
-            tpmVerifier.verifyTpmCertify(evidence.tpmCertifyReport, evidence.akPub);
         return AttestationResult({
             akPub: evidence.akPub,
             certifiedKey: certifyResult.certifiedKey,
             ownerFingerprint: ownerFingerprint,
-            akPubFingerprint: akPubFingerprint,
+            akPubFingerprint: collateralResult.akPubFingerprint,
             tpmSigningKeyFingerprint: certifyResult.certifiedKeyFingerprint,
-            teeReportBytesHash: teeResult.teeReportBytesHash,
+            teeReportBytesHash: reportHash,
             tpmSignatureHash: quoteResult.tpmSignatureHash
         });
     }
 
-    function _verifyTeeSecurityPolicy(TeeVerificationResult memory teeResult, PolicyContext memory policyContext)
-        private
-        view
-    {
+    function _verifyTeeSecurityPolicy(
+        PlatformKind kind,
+        TeeVerificationResult memory teeResult,
+        PolicyContext memory policyContext
+    ) private view {
         teeSecurityPolicyVerifier.verifyTeePolicy(
             VerifiedTeePolicyInputs({
+                platformKind: kind,
                 teeType: teeResult.teeType,
                 enabledTeeAttributes: teeResult.enabledTeeAttributes,
                 intelTdxTcbStatusBit: teeResult.intelTdxTcbStatusBit,
@@ -568,29 +611,90 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         );
     }
 
-    function _verifyProviderEvidence(
-        AkPubCollateralType collateralType,
-        TeeVerificationResult memory teeResult,
+    function _verifyCpuReport(AttestationEvidence calldata evidence)
+        private
+        returns (TeeVerificationResult memory result)
+    {
+        result = teeVerifier.verifyTeeReport(evidence.teeReport);
+        if (!result.valid || result.teeType != evidence.teeReport.teeType) revert TeeVerificationFailed();
+    }
+
+    function _requireGcpBank(PolicyContext memory context) private pure {
+        if (context.pcrBankSelection == PcrBankSelection.Sha384) {
+            revert GcpSha256PolicyBankRequired(context.pcrBankSelection);
+        }
+    }
+
+    function _verifyGcpSev(AttestationEvidence calldata evidence, PolicyContext memory context)
+        private
+        view
+        returns (TeeVerificationResult memory result, PcrPolicyBlock memory)
+    {
+        _requireGcpBank(context);
+        if (
+            evidence.teeReport.verificationBackendType != VerificationBackendType.Solidity
+                || evidence.teeReport.data.length != 0
+        ) {
+            revert InvalidGcpSevEvidence();
+        }
+        bytes[] memory chain = abi.decode(evidence.akPubCollateral.data, (bytes[]));
+        akCollateralVerifier.requireGcpProductionIdentity(chain[0]);
+        result.valid = true;
+        result.teeType = TEEType.AmdSev;
+        result.teeReportBytesHash = _gcpSevReportHash(chain[0]);
+        return (result, _emptyProviderPcrPolicy());
+    }
+
+    function _verifyGcpTdx(AttestationEvidence calldata evidence, PolicyContext memory context)
+        private
+        returns (TeeVerificationResult memory result, PcrPolicyBlock memory)
+    {
+        return _verifyGcpCpu(evidence, context);
+    }
+
+    function _verifyGcpSevSnp(AttestationEvidence calldata evidence, PolicyContext memory context)
+        private
+        returns (TeeVerificationResult memory result, PcrPolicyBlock memory)
+    {
+        return _verifyGcpCpu(evidence, context);
+    }
+
+    function _verifyGcpCpu(AttestationEvidence calldata evidence, PolicyContext memory context)
+        private
+        returns (TeeVerificationResult memory result, PcrPolicyBlock memory)
+    {
+        _requireGcpBank(context);
+        result = _verifyCpuReport(evidence);
+        return (result, _gcpProviderPcrPolicy(teeVerifier.deriveGcpPcr15ExtendValue(result)));
+    }
+
+    function _verifyAzureTdx(AttestationEvidence calldata evidence, AkCollateralVerificationResult memory collateral)
+        private
+        returns (TeeVerificationResult memory result, PcrPolicyBlock memory)
+    {
+        result = _verifyCpuReport(evidence);
+        if (collateral.teeType != result.teeType) revert AzureMaaTeeTypeMismatch(result.teeType, collateral.teeType);
+        _verifyAzureBinding(result, collateral.bindingHash, DCAP_REPORT_DATA_OFFSET);
+        return (result, _emptyProviderPcrPolicy());
+    }
+
+    function _verifyAzureSevSnp(AttestationEvidence calldata evidence, AkCollateralVerificationResult memory collateral)
+        private
+        returns (TeeVerificationResult memory result, PcrPolicyBlock memory)
+    {
+        result = _verifyCpuReport(evidence);
+        if (collateral.teeType != result.teeType) revert AzureMaaTeeTypeMismatch(result.teeType, collateral.teeType);
+        _verifyAzureBinding(result, collateral.bindingHash, SNP_REPORT_DATA_OFFSET);
+        return (result, _emptyProviderPcrPolicy());
+    }
+
+    function _verifyAwsSevSnp(
+        AttestationEvidence calldata evidence,
         AkCollateralVerificationResult memory collateralResult,
         PolicyContext memory policyContext,
         bytes32 expectedQualifyingData
-    ) private view returns (PcrPolicyBlock memory providerPcrPolicy) {
-        providerPcrPolicy = _emptyProviderPcrPolicy();
-        if (collateralType == AkPubCollateralType.AzureMaaJwt) {
-            if (collateralResult.teeType != teeResult.teeType) {
-                revert AzureMaaTeeTypeMismatch(teeResult.teeType, collateralResult.teeType);
-            }
-            _verifyAzureBinding(teeResult, collateralResult.bindingHash);
-            return providerPcrPolicy;
-        }
-        if (collateralType == AkPubCollateralType.GcpCertChain) {
-            if (policyContext.pcrBankSelection == PcrBankSelection.Sha384) {
-                revert GcpSha256PolicyBankRequired(policyContext.pcrBankSelection);
-            }
-            bytes32 extendValue = teeVerifier.deriveGcpPcr15ExtendValue(teeResult);
-            return _gcpProviderPcrPolicy(extendValue);
-        }
-
+    ) private returns (TeeVerificationResult memory teeResult, PcrPolicyBlock memory) {
+        teeResult = _verifyCpuReport(evidence);
         if (policyContext.pcrBankSelection == PcrBankSelection.Sha256) {
             revert AwsSha384PolicyBankRequired();
         }
@@ -615,7 +719,7 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         _verifyAwsDocumentFreshness(collateralResult.documentTimestampSeconds);
 
         bytes32 reportId = LibBytes.readBytes32(teeResult.reportData, SNP_REPORT_ID_OFFSET);
-        return _awsProviderPcrPolicy(reportId, policyContext.pcrBankSelection);
+        return (teeResult, _awsProviderPcrPolicy(reportId, policyContext.pcrBankSelection));
     }
 
     function _gcpProviderPcrPolicy(bytes32 extendValue) internal pure returns (PcrPolicyBlock memory policyBlock) {
@@ -659,24 +763,19 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         PolicyContext memory policyContext = _lookupPolicyContext(
             context.workloadId, context.baseImageId, context.platformProfileId, context.measurementVariantId
         );
-        PcrPolicyBlock memory providerPcrPolicy = _emptyProviderPcrPolicy();
-        ExpectedTpmPolicy memory expectedTpmPolicy = _expectedTpmPolicy(policyContext, providerPcrPolicy);
-        TpmVerificationRequest memory request = _buildTpmVerificationRequest(
-            policyContext, providerPcrPolicy, evidence.tpmQuoteReport.verificationBackendType
+        (bool named, PlatformKind kind) = teeSecurityPolicyVerifier.publishedPlatformKind(
+            policyContext.platformAttributes, policyContext.variantAttributes
         );
-        bytes32 expectedQualifyingData = _expectedQualifyingData(context.ownerFingerprint);
-        TpmQuoteVerificationResult memory quoteResult = tpmVerifier.verifyTpmQuote(
+        (TpmQuoteVerificationResult memory quoteResult, TpmCertifyVerificationResult memory certifyResult) = _verifySessionTpm(
             evidence.tpmQuoteReport,
+            evidence.tpmCertifyReport,
             evidence.akPub,
-            expectedQualifyingData,
-            request,
-            expectedTpmPolicy.policyCommitment,
-            expectedTpmPolicy.pcrSelect
+            _expectedQualifyingData(context.ownerFingerprint),
+            policyContext,
+            _emptyProviderPcrPolicy(),
+            named && kind == PlatformKind.GcpSev
         );
         _advanceOwnerNonce(context.ownerFingerprint);
-
-        TpmCertifyVerificationResult memory certifyResult =
-            tpmVerifier.verifyTpmCertify(evidence.tpmCertifyReport, evidence.akPub);
         bytes32 sessionKeyFingerprint = LibKey.computeKeyFingerprint(evidence.sessionKey);
 
         // The successor must not reuse the predecessor's TPM signing key or session key:
@@ -770,54 +869,43 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         });
     }
 
-    function _buildTpmVerificationRequest(
+    function _verifySessionTpm(
+        TpmReport calldata quote,
+        TpmReport calldata certify,
+        PublicIdentity calldata ak,
+        bytes32 nonce,
         PolicyContext memory context,
-        PcrPolicyBlock memory providerPcrPolicy,
-        VerificationBackendType backend
-    ) private view returns (TpmVerificationRequest memory request) {
+        PcrPolicyBlock memory providerPolicy,
+        bool requireGcpSevPins
+    ) private returns (TpmQuoteVerificationResult memory, TpmCertifyVerificationResult memory) {
+        TpmVerificationRequest memory request;
         request.pcrBankSelection = context.pcrBankSelection;
-        request.providerPcrPolicy = providerPcrPolicy;
-        if (backend == VerificationBackendType.Solidity) {
+        request.providerPcrPolicy = providerPolicy;
+        if (quote.verificationBackendType == VerificationBackendType.Solidity || requireGcpSevPins) {
             ResolvedPcrPolicy memory policy = _loadResolvedPcrPolicy(
                 context.workloadId, context.baseImageId, context.platformProfileId, context.measurementVariantId
             );
             request.invariantPcrPolicy = policy.invariantPcrPolicy;
             request.variantPcrPolicy = policy.variantPcrPolicy;
             request.workloadPcrPolicy = policy.workloadPcrPolicy;
-        } else {
-            request.invariantPcrPolicy = _emptyProviderPcrPolicy();
-            request.variantPcrPolicy = _emptyProviderPcrPolicy();
-            request.workloadPcrPolicy = _emptyProviderPcrPolicy();
         }
-    }
-
-    function _expectedTpmPolicy(PolicyContext memory context, PcrPolicyBlock memory providerPcrPolicy)
-        private
-        pure
-        returns (ExpectedTpmPolicy memory expected)
-    {
-        PcrPolicyBlockMetadata memory providerMetadata = PcrPolicy.metadataMemory(providerPcrPolicy);
-        expected.policyCommitment = PcrPolicy.policyCommitment(
-            context.invariantPcrPolicyMetadata.blockHash,
-            context.variantPcrPolicyMetadata.blockHash,
-            context.workloadPcrPolicyMetadata.blockHash,
-            providerMetadata.blockHash
-        );
-        expected.pcrSelect = PcrPolicy.combinePcrSelect(
-            context.pcrBankSelection,
+        return tpmVerifier.verifySessionTpm(
+            quote,
+            certify,
+            ak,
+            nonce,
+            request,
             context.invariantPcrPolicyMetadata,
             context.variantPcrPolicyMetadata,
             context.workloadPcrPolicyMetadata,
-            providerMetadata
+            requireGcpSevPins
         );
     }
 
-    function _verifyAzureBinding(TeeVerificationResult memory teeResult, bytes32 bindingHash) private pure {
-        uint256 reportDataOffset;
-        if (teeResult.teeType == TEEType.IntelTDX) reportDataOffset = DCAP_REPORT_DATA_OFFSET;
-        else if (teeResult.teeType == TEEType.AmdSevSnp) reportDataOffset = SNP_REPORT_DATA_OFFSET;
-        else revert UnsupportedAzureTeeType(teeResult.teeType);
-
+    function _verifyAzureBinding(TeeVerificationResult memory teeResult, bytes32 bindingHash, uint256 reportDataOffset)
+        private
+        pure
+    {
         uint256 minRequired = reportDataOffset + 64;
         if (teeResult.reportData.length < minRequired) {
             revert AzureTeeReportDataTooShort(teeResult.reportData.length, minRequired);
@@ -1066,7 +1154,12 @@ contract SessionRegistry is ISessionRegistry, OwnableUpgradeable, UUPSUpgradeabl
         _requireSignature(ownerIdentity, message, ownerSignature);
     }
 
-    function _computeSessionId(bytes32 tpmSignatureHash, bytes32 teeReportBytesHash) private pure returns (bytes32) {
+    /// @dev The caller must first verify this exact GcpCertChain and match its leaf key to the quote AK.
+    function _gcpSevReportHash(bytes memory verifiedLeaf) internal pure returns (bytes32) {
+        return keccak256(abi.encode(keccak256("CVM_GCP_SEV_AK_CERT_V1"), keccak256(verifiedLeaf)));
+    }
+
+    function _computeSessionId(bytes32 tpmSignatureHash, bytes32 teeReportBytesHash) internal pure returns (bytes32) {
         return keccak256(abi.encode(SESSION_DOMAIN, tpmSignatureHash, teeReportBytesHash));
     }
 

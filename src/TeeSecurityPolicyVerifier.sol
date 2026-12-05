@@ -8,6 +8,7 @@ import {
 } from "./interfaces/registries/IAmdSnpSecurityPolicyRegistry.sol";
 import {Attribute, AttributeRequirement} from "./types/Common.sol";
 import {
+    PLATFORM_PROFILES_ALLOWED,
     TEE_ATTRIBUTE_AMD_SEV_SNP_DEBUG,
     TEE_ATTRIBUTE_AMD_SEV_SNP_MIGRATE_MA,
     TEE_ATTRIBUTE_AMD_SEV_SNP_TCB_MINIMUM,
@@ -22,6 +23,7 @@ import {
     TEE_ATTRIBUTE_TRUE,
     TEE_ATTRIBUTE_FALSE
 } from "./types/Constants.sol";
+import {PlatformKind, PlatformKinds} from "./lib/PlatformKinds.sol";
 import {TEEType} from "./types/Evidence.sol";
 import {AmdSnpPolicy} from "./lib/AmdSnpPolicy.sol";
 
@@ -42,6 +44,7 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
     error InvalidPackedTeeAttributeRequirementLength(bytes32 key, uint256 actualLength);
     error InvalidCpuidTcbPolicyMarker(bytes32 actualValue);
     error ConflictingCpuidTcbPolicy();
+    error GcpSevRequiresWorkloadOptIn();
     error BaseImageOnlyAttributeRequirement(bytes32 key);
 
     bytes16 private constant HEX_DIGITS = "0123456789abcdef";
@@ -49,6 +52,16 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
 
     constructor(IAmdSnpSecurityPolicyRegistry amdSnpSecurityPolicyRegistry_) {
         amdSnpSecurityPolicyRegistry = amdSnpSecurityPolicyRegistry_;
+    }
+
+    function publishedPlatformKind(Attribute[] calldata profile, Attribute[] calldata variant)
+        public
+        pure
+        returns (bool found, PlatformKind kind)
+    {
+        bytes32 name;
+        (found, name) = _findEffectiveAttribute(profile, variant, PLATFORM_PROFILES_ALLOWED);
+        if (found) kind = PlatformKinds.named(name);
     }
 
     /// @inheritdoc ITeeSecurityPolicyVerifier
@@ -63,14 +76,40 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
                 revert BaseImageOnlyAttributeRequirement(requirements[i].key);
             }
         }
-        _verifyGenericAttributes(profileAttributes, variantAttributes, requirements);
+        bytes32 name = PlatformKinds.nameOf(inputs.platformKind);
+        (bool published, bytes32 platformValue) =
+            _findEffectiveAttribute(profileAttributes, variantAttributes, PLATFORM_PROFILES_ALLOWED);
+        if (
+            PlatformKinds.tee(inputs.platformKind) != inputs.teeType
+                || (published ? platformValue != name : inputs.platformKind == PlatformKind.GcpSev)
+        ) {
+            revert PlatformKinds.PlatformEvidenceMismatch();
+        }
+        if (inputs.platformKind == PlatformKind.GcpSev) _requireGcpSevWorkloadOptIn(requirements, name);
+        _verifyGenericAttributes(profileAttributes, variantAttributes, requirements, name, published);
 
         if (inputs.teeType == TEEType.IntelTDX) {
             _verifyIntelTdxPolicy(inputs, profileAttributes, variantAttributes, requirements);
             return;
         }
 
-        _verifyAmdSevSnpPolicy(inputs, profileAttributes, variantAttributes, requirements);
+        if (inputs.teeType == TEEType.AmdSevSnp) {
+            _verifyAmdSevSnpPolicy(inputs, profileAttributes, variantAttributes, requirements);
+        }
+    }
+
+    function _requireGcpSevWorkloadOptIn(AttributeRequirement[] calldata requirements, bytes32 platformName)
+        private
+        pure
+    {
+        for (uint256 i; i < requirements.length; ++i) {
+            if (requirements[i].key != PLATFORM_PROFILES_ALLOWED) continue;
+            bytes32[] calldata values = requirements[i].allowedValues;
+            for (uint256 j; j < values.length; ++j) {
+                if (values[j] == platformName) return;
+            }
+        }
+        revert GcpSevRequiresWorkloadOptIn();
     }
 
     function _verifyIntelTdxPolicy(
@@ -279,14 +318,22 @@ contract TeeSecurityPolicyVerifier is ITeeSecurityPolicyVerifier {
     function _verifyGenericAttributes(
         Attribute[] calldata profileAttributes,
         Attribute[] calldata variantAttributes,
-        AttributeRequirement[] calldata requirements
+        AttributeRequirement[] calldata requirements,
+        bytes32 platformName,
+        bool published
     ) private pure {
         for (uint256 i = 0; i < requirements.length; i++) {
             bytes32 key = requirements[i].key;
             if (_isTeeAttributeKey(key)) continue;
 
-            (bool found, bytes32 actualValue) = _findEffectiveAttribute(profileAttributes, variantAttributes, key);
-            if (!found) revert AttributeNotFound(key);
+            bytes32 actualValue = platformName;
+            if (key == PLATFORM_PROFILES_ALLOWED) {
+                if (!published) revert AttributeNotFound(key);
+            } else {
+                bool found;
+                (found, actualValue) = _findEffectiveAttribute(profileAttributes, variantAttributes, key);
+                if (!found) revert AttributeNotFound(key);
+            }
 
             bytes32[] calldata allowedValues = requirements[i].allowedValues;
             if (allowedValues.length == 0) continue;

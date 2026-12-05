@@ -9,7 +9,9 @@ enum TEEType {
     /// @dev Intel Trust Domain Extensions (TDX)
     IntelTDX,
     /// @dev AMD Secure Encrypted Virtualization - Secure Nested Paging (SEV-SNP)
-    AmdSevSnp
+    AmdSevSnp,
+    /// @dev AMD SEV without an SNP report. Requires a supported provider evidence path.
+    AmdSev
 }
 
 /// @notice Backend used to verify TEE attestation reports
@@ -50,7 +52,7 @@ enum AkPubCollateralType {
 struct TeeReport {
     /// @dev Verification backend that will process this report
     VerificationBackendType verificationBackendType;
-    /// @dev TEE technology type (Intel TDX or AMD SEV-SNP)
+    /// @dev TEE technology type (IntelTDX, AmdSevSnp or AmdSev)
     TEEType teeType;
     /// @dev Polymorphic data field:
     ///      - Solidity: raw TeeAttestationReport bytes
@@ -69,7 +71,7 @@ struct TeeVerificationResult {
     ///      Use TeeVerifier.extractDcapReportData() or extractSnpReportData()
     ///      to extract the 64-byte user data field from this report body.
     bytes reportData;
-    /// @dev TEE technology type (Intel TDX or AMD SEV-SNP)
+    /// @dev TEE technology type (IntelTDX, AmdSevSnp or AmdSev)
     TEEType teeType;
     /// @dev Stable bit set for verified Boolean TEE security attributes.
     ///      Bit 0: Intel TDX DEBUG.

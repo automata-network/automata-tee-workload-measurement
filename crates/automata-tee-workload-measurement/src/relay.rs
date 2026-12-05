@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use tracing::info;
 
 use crate::session_registry::{
-    SessionRegistry, compute_new_session_id, compute_session_id_from_parts,
+    SessionRegistry, compute_new_session_id, compute_session_id_from_evidence,
 };
 use crate::stubs::PublicIdentity;
 
@@ -95,10 +95,7 @@ impl Relay {
         let owner_signature: Bytes = request.owner_signature;
 
         // Pre-compute session ID for logging
-        let session_id = compute_session_id_from_parts(
-            &request.evidence.tpm_quote_report,
-            &request.evidence.tee_report,
-        )?;
+        let session_id = compute_session_id_from_evidence(&request.evidence)?;
 
         info!(
             session_id = %session_id,

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: UNLICENSED
 pragma solidity ^0.8.27;
 
+import {GoogleInstanceIdentity} from "../src/lib/GoogleInstanceIdentity.sol";
+
 import {Script, console} from "forge-std/Script.sol";
 
 import {ITpmAttestation} from "@automata-network/automata-tpm-attestation/interfaces/ITpmAttestation.sol";
@@ -119,6 +121,10 @@ contract AnvilLifecycleTeeVerifier is ITeeVerifier {
 
 /// @dev Transaction-path mock only. The test sets the AK returned for the next operation.
 contract AnvilLifecycleAkVerifier is IAkCollateralVerifier {
+    function requireGcpProductionIdentity(bytes calldata leaf) external pure {
+        GoogleInstanceIdentity.requireProduction(leaf);
+    }
+
     PublicIdentity private _akPub;
 
     function validateAkPub(AkPubCollateralType, PublicIdentity calldata akPub)

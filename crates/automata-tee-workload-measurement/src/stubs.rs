@@ -459,7 +459,7 @@ fn verification_backend_type(value: u8) -> Result<u8> {
 
 fn tee_type(value: u8) -> Result<u8> {
     match value {
-        0..=1 => Ok(value),
+        0..=2 => Ok(value),
         _ => anyhow::bail!("Invalid TEEType value: {value}"),
     }
 }

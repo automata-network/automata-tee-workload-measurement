@@ -15,6 +15,7 @@ import {IAwsNitroTpmZkVerifierAdapter} from "../interfaces/zk/IZkVerifierAdapter
 import {LibString} from "@solady/utils/LibString.sol";
 import {Base64} from "@solady/utils/Base64.sol";
 import {LibKey} from "../lib/LibKey.sol";
+import {GoogleInstanceIdentity} from "../lib/GoogleInstanceIdentity.sol";
 import {TpmBase} from "./TpmBase.sol";
 
 /// @title AkCollateralVerifier
@@ -676,6 +677,10 @@ contract AkCollateralVerifier is IAkCollateralVerifier, TpmBase {
             documentTimestampSeconds: 0,
             pcrCommitment: PcrCommitment({pcrSelect: bytes32(0), pcrDigest: bytes32(0)})
         });
+    }
+
+    function requireGcpProductionIdentity(bytes calldata leaf) external pure {
+        GoogleInstanceIdentity.requireProduction(leaf);
     }
 
     function _verifyAwsNitroTpmCollateral(bytes calldata data, VerificationBackendType backend)

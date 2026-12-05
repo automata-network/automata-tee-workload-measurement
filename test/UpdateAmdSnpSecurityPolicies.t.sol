@@ -6,7 +6,7 @@ import {UpdateAmdSnpSecurityPolicies} from "../script/UpdateAmdSnpSecurityPolici
 import {AmdSnpSecurityPolicyUpdate} from "../src/interfaces/registries/IAmdSnpSecurityPolicyRegistry.sol";
 
 contract UpdateAmdSnpSecurityPoliciesHarness is UpdateAmdSnpSecurityPolicies {
-    function parsePolicyUpdates(string memory policyJson) external view returns (AmdSnpSecurityPolicyUpdate[] memory) {
+    function parsePolicyUpdates(string memory policyJson) external pure returns (AmdSnpSecurityPolicyUpdate[] memory) {
         return _parsePolicyUpdates(policyJson);
     }
 }
@@ -15,10 +15,10 @@ contract UpdateAmdSnpSecurityPoliciesTest is Test {
     function testParsesDocumentedNamedFieldJson() public {
         string memory policyJson = string.concat(
             '{"policies":[{',
-            '"cpuid":1638657,',
-            '"expectedRevision":6,',
             '"revision":7,',
             '"active":true,',
+            '"expectedRevision":6,',
+            '"cpuid":1638657,',
             '"minimumTcb":"0x00000000de1d000400000000de1d000400000000de1d000400000000de1d0004",',
             '"platformInfoPolicy":"0x0000000000000000000000000000000000000000000000000000000000000020",',
             '"requiredLaunchMitigationVector":3,',
