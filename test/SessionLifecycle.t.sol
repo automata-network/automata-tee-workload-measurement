@@ -1558,7 +1558,9 @@ contract SessionLifecycleTest is Test {
         profiles[0] = PlatformProfile({
             name: "test-platform",
             pcrBankSelection: PcrBankSelection.Sha256,
-            invariantPcrPolicy: PcrPolicyBlock({pcrSpecs256: _staticPcr23Policy(bytes32(0)), pcrSpecs384: new PcrSpec384[](0)}),
+            invariantPcrPolicy: PcrPolicyBlock({
+                pcrSpecs256: _staticPcr23Policy(bytes32(0)), pcrSpecs384: new PcrSpec384[](0)
+            }),
             attributes: _teeAttributes(key, profileMode)
         });
         MeasurementVariant[][] memory variants = new MeasurementVariant[][](1);
@@ -1614,7 +1616,9 @@ contract SessionLifecycleTest is Test {
         profiles[0] = PlatformProfile({
             name: "test-platform",
             pcrBankSelection: PcrBankSelection.Sha256,
-            invariantPcrPolicy: PcrPolicyBlock({pcrSpecs256: _staticPcr23Policy(bytes32(0)), pcrSpecs384: new PcrSpec384[](0)}),
+            invariantPcrPolicy: PcrPolicyBlock({
+                pcrSpecs256: _staticPcr23Policy(bytes32(0)), pcrSpecs384: new PcrSpec384[](0)
+            }),
             attributes: attributes
         });
         MeasurementVariant[][] memory variants = new MeasurementVariant[][](1);
@@ -1690,7 +1694,9 @@ contract SessionLifecycleTest is Test {
         profiles[0] = PlatformProfile({
             name: "test-platform",
             pcrBankSelection: PcrBankSelection.Sha256,
-            invariantPcrPolicy: PcrPolicyBlock({pcrSpecs256: _staticPcr23Policy(bytes32(0)), pcrSpecs384: new PcrSpec384[](0)}),
+            invariantPcrPolicy: PcrPolicyBlock({
+                pcrSpecs256: _staticPcr23Policy(bytes32(0)), pcrSpecs384: new PcrSpec384[](0)
+            }),
             attributes: new Attribute[](0)
         });
         MeasurementVariant[][] memory variants = new MeasurementVariant[][](1);
@@ -1920,7 +1926,9 @@ contract SessionLifecycleTest is Test {
         );
         CertPubkey memory key = CertPubkey({algo: 0x0023, params: 0x0003, data: _identity(ALGO_ID_ES256, 44).key});
         vm.mockCall(
-            TPM_ATTESTATION, ITpmAttestation.verifyTpmKeyCertification.selector, abi.encode(key, abi.encodePacked(nonce))
+            TPM_ATTESTATION,
+            ITpmAttestation.verifyTpmKeyCertification.selector,
+            abi.encode(key, abi.encodePacked(nonce))
         );
         bytes32 reportHash = keccak256(abi.encode(keccak256("CVM_GCP_SEV_AK_CERT_V1"), keccak256("test-leaf")));
         bytes32 successor = sessionRegistry.rotateKey(
